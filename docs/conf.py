@@ -103,6 +103,7 @@ exclude_patterns = ['_build',
                     'Users_Guide/compute-platform',
                     'Users_Guide/use-cases/matthew',
                     'Users_Guide/use-cases/lulc',
+                    'Users_Guide/use-cases/energy',
                    ]
 
 # Suppress certain warning messages
