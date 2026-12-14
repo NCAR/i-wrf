@@ -43,8 +43,8 @@ def main():
 
     # check if requested field is in the dataset
     if args.field_name not in ds.variables:
-        print(f'ERROR: Field {args.field_name} not found in dataset')
-        xr.close_dataset(ds)
+        print(f'ERROR: Field {args.field_name} not found in dataset: {args.data_file}')
+        ds.close()
         sys.exit(1)
 
     # set message type to surface for standard or upper air for profiler
