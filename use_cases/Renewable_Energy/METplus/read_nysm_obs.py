@@ -22,6 +22,10 @@ STATION_TABLE_COLUMN_RENAME = {
 
 LOCATION_VARS = ["latitude", "longitude", "elevation"]
 
+# conversion factors to get units that match the WRF output
+KNOTS_TO_METERS_PER_SECOND = 0.514444
+CELSIUS_TO_KELVIN_OFFSET = 273.15
+
 # MET 11-column format
 # (1) typ  - string:  Message_Type ('ADPSFC')
 # (2) sid  - string:  Station_ID (AIRPORT)
@@ -41,14 +45,18 @@ def main():
     args = read_args()
     ds = xr.open_dataset(args.data_file)
 
-    # check if requested field is in the dataset
-    if args.field_name not in ds.variables:
-        print(f'ERROR: Field {args.field_name} not found in dataset: {args.data_file}')
+    # check if requested fields are in the dataset
+    missing_fields = [name for name in args.field_names if name not in ds.variables]
+    if missing_fields:
+        print(f'ERROR: Field(s) {", ".join(missing_fields)} not found in dataset: {args.data_file}')
         ds.close()
         sys.exit(1)
 
     # set message type to surface for standard or upper air for profiler
     message_type = 'ADPSFC' if 'range' not in ds.variables else 'ADPUPA'
+
+    for field_name in args.field_names:
+        ds[field_name] = convert_units(args, ds[field_name])
 
     # check if dataset has location information included in the file
     has_location_info = all(var in ds.variables for var in LOCATION_VARS)
@@ -61,11 +69,31 @@ def main():
 
     # set location variables as coordinates
     ds = ds.set_coords(LOCATION_VARS)
-    df = ds[args.field_name].to_dataframe().reset_index()
 
-    return dataframe_to_met_format(args, df, message_type)
+    point_data = []
+    for field_name in args.field_names:
+        df = ds[field_name].to_dataframe().reset_index()
+        point_data.extend(dataframe_to_met_format(args, df, field_name, message_type))
 
-def dataframe_to_met_format(args: Namespace, df, message_type: str) -> Any:
+    return point_data
+
+def convert_units(args: Namespace, da: xr.DataArray) -> xr.DataArray:
+    """Convert observation units to match the WRF output, using the units attribute."""
+    units = da.attrs.get('units')
+
+    # wind speed: knots (profiler velocity) to m/s
+    if units == 'knots':
+        print_debug(args.debug, f"Converting {da.name} from knots to m/s")
+        return (da * KNOTS_TO_METERS_PER_SECOND).assign_attrs(da.attrs, units='m/s')
+
+    # temperature: degC to K
+    if units == 'degC':
+        print_debug(args.debug, f"Converting {da.name} from degC to K")
+        return (da + CELSIUS_TO_KELVIN_OFFSET).assign_attrs(da.attrs, units='K')
+
+    return da
+
+def dataframe_to_met_format(args: Namespace, df, field_name: str, message_type: str) -> Any:
     print_debug(args.debug, df)
     print_debug(args.debug, "Removing rows with NaN values")
     df.dropna(inplace=True)
@@ -74,22 +102,24 @@ def dataframe_to_met_format(args: Namespace, df, message_type: str) -> Any:
     print_debug(args.debug, "Reformat and add columns to match MET format")
     df['typ'] = message_type
     df['lvl'] = 0
-    df['hgt'] = df['elevation']
+    # profiler obs: height above ground of the range gate
+    # standard obs: station elevation
+    df['hgt'] = df['range'] if 'range' in df.columns else df['elevation']
     df['qc'] = 'NYSM'
     df.rename(columns={
         'station': 'sid',
         'time': 'vld',
-        args.field_name: 'obs',
+        field_name: 'obs',
         'latitude': 'lat',
         'longitude': 'lon',
         'elevation': 'elv'
     }, inplace=True)
     df['vld'] = df['vld'].dt.strftime('%Y%m%d_%H%M%S')
-    df['var'] = args.field_name
+    df['var'] = field_name
 
     # reorder to match expected MET format
     df = df[MET_COLUMN_ORDER]
-    print(df)
+    print_debug(args.debug, df)
 
     return df.values.tolist()
 
@@ -99,25 +129,22 @@ def print_debug(debug, content):
 
 def add_location_from_station_file(args: Namespace, ds) -> Any:
     station_df = read_station_file(args.station_file)
-    latitudes = []
-    longitudes = []
+    locations = {var: [] for var in LOCATION_VARS}
 
-    # remove PROF_ from the profiler station names and set the location info from the station file
+    # set the location info for each station from the station file
     for station_name in ds.station.values:
         if station_name in station_df.index:
-            latitudes.append(station_df.loc[station_name, "latitude"])
-            longitudes.append(station_df.loc[station_name, "longitude"])
+            for var in LOCATION_VARS:
+                locations[var].append(station_df.loc[station_name, var])
         else:
             # warn and add NaN values if station not found in station file
             print(f'WARNING: Station {station_name} not found in station lookup file.')
-            latitudes.append(np.nan)
-            longitudes.append(np.nan)
+            for var in LOCATION_VARS:
+                locations[var].append(np.nan)
 
-    ds["latitude"] = ("station", latitudes)
-    ds["longitude"] = ("station", longitudes)
+    for var in LOCATION_VARS:
+        ds[var] = ("station", locations[var])
 
-    # rename range to elevation for consistency
-    ds = ds.rename({"range": "elevation"})
     return ds
 
 
@@ -125,7 +152,7 @@ def read_args():
     # read arguments: station CSV file, data file, [profiler/standard]
     argparser = argparse.ArgumentParser()
     argparser.add_argument('data_file', help='Data file to read')
-    argparser.add_argument('field_name', help='Field name to read')
+    argparser.add_argument('field_names', nargs='+', help='One or more field names to read')
     argparser.add_argument('--station_file', required=False, help='Station CSV file to get lat/lon if needed')
     argparser.add_argument('--debug', action="store_true", help='Print debug messages')
     args = argparser.parse_args()
